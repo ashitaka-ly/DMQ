@@ -2,16 +2,29 @@ package main
 
 import (
 	"bufio"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 
-	"dmq/internal/pubsub"
+	"dmq/internal/logstore"
+	"dmq/internal/offset"
 )
 
 func main() {
-	b := pubsub.New()
+	ls, err := logstore.New("data/logs", 3)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ls.Close()
+	osf, err := offset.New("data/offsets")
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	ln, err := net.Listen("tcp", ":6000")
 	if err != nil {
 		log.Fatal(err)
@@ -23,51 +36,116 @@ func main() {
 			log.Println("accept error:", err)
 			continue
 		}
-		go handleConn(conn, b)
+		go handleConn(conn, ls, osf)
 	}
 }
 
-func handleConn(conn net.Conn, b *pubsub.Broker) {
+// Protocol:
+// PUBLISH <topic> <message>  -> returns OK <offset>
+// PULL <topic> <subscription> <maxBytes> -> returns series of lines: MSG <offset> <timestamp> <payload> ... END <nextOffset>
+// ACK <topic> <subscription> <offset> -> commit offset, returns OK
+
+func handleConn(conn net.Conn, ls *logstore.LogStore, osf *offset.OffsetStore) {
 	defer conn.Close()
 	r := bufio.NewReader(conn)
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
+			if err != io.EOF {
+				log.Println("read error:", err)
+			}
 			return
 		}
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, " ", 3)
+		parts := strings.SplitN(line, " ", 4)
 		cmd := strings.ToUpper(parts[0])
 		switch cmd {
 		case "PUBLISH":
-			if len(parts) < 3 {
-				fmt.Fprintln(conn, "ERR missing args")
-				continue
-			}
-			topic := parts[1]
-			msg := parts[2]
-			b.Publish(topic, msg)
-			fmt.Fprintln(conn, "OK")
-		case "SUBSCRIBE":
+			// framed publish: header line contains topic, then 4-byte big-endian length and payload bytes
 			if len(parts) < 2 {
 				fmt.Fprintln(conn, "ERR missing topic")
 				continue
 			}
 			topic := parts[1]
-			ch := b.Subscribe(topic)
-			fmt.Fprintln(conn, "OK SUBSCRIBED", topic)
-			for m := range ch {
-				if _, err := fmt.Fprintln(conn, m); err != nil {
-					b.Unsubscribe(topic, ch)
-					return
+			var lenBuf [4]byte
+			if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+				fmt.Fprintln(conn, "ERR read length:", err)
+				continue
+			}
+			payloadLen := int(binary.BigEndian.Uint32(lenBuf[:]))
+			if payloadLen < 0 || payloadLen > 10*1024*1024 {
+				fmt.Fprintln(conn, "ERR invalid payload length")
+				continue
+			}
+			payload := make([]byte, payloadLen)
+			if _, err := io.ReadFull(r, payload); err != nil {
+				fmt.Fprintln(conn, "ERR read payload:", err)
+				continue
+			}
+			off, err := ls.Append(topic, payload)
+			if err != nil {
+				fmt.Fprintln(conn, "ERR", err)
+				continue
+			}
+			fmt.Fprintln(conn, "OK", off)
+
+		case "PULL":
+			if len(parts) < 4 {
+				fmt.Fprintln(conn, "ERR missing args")
+				continue
+			}
+			topic := parts[1]
+			subscription := parts[2]
+			maxBytes, _ := strconv.Atoi(parts[3])
+			// start from committed offset
+			off, err := osf.Get(topic, subscription)
+			if err != nil {
+				fmt.Fprintln(conn, "ERR", err)
+				continue
+			}
+			entries, next, err := ls.Read(topic, off, maxBytes)
+			if err != nil {
+				fmt.Fprintln(conn, "ERR", err)
+				continue
+			}
+			for _, e := range entries {
+				// send header: MSG <offset> <timestamp> <payloadLen>\n
+				fmt.Fprintf(conn, "MSG %d %d %d\n", e.Offset, e.Timestamp, len(e.Payload))
+				if len(e.Payload) > 0 {
+					if _, err := conn.Write(e.Payload); err != nil {
+						log.Println("write payload err:", err)
+						break
+					}
 				}
 			}
+			fmt.Fprintln(conn, "END", next)
+
+		case "ACK":
+			if len(parts) < 4 {
+				fmt.Fprintln(conn, "ERR missing args")
+				continue
+			}
+			topic := parts[1]
+			subscription := parts[2]
+			offStr := parts[3]
+			off, err := strconv.ParseUint(offStr, 10, 64)
+			if err != nil {
+				fmt.Fprintln(conn, "ERR invalid offset")
+				continue
+			}
+			if err := osf.Commit(topic, subscription, off); err != nil {
+				fmt.Fprintln(conn, "ERR", err)
+				continue
+			}
+			fmt.Fprintln(conn, "OK")
+
 		case "QUIT":
 			fmt.Fprintln(conn, "BYE")
 			return
+
 		default:
 			fmt.Fprintln(conn, "ERR unknown command")
 		}
