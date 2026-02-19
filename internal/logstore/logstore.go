@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -25,6 +26,11 @@ type LogStore struct {
 	topics    map[string]*topicLog
 	mu        sync.Mutex
 	syncEvery int // 每写入 N 条做一次 fsync
+	// 背景定时刷盘
+	flushInterval time.Duration
+	done          chan struct{}
+	wg            sync.WaitGroup
+	closeOnce     sync.Once
 }
 
 type topicLog struct {
@@ -44,8 +50,39 @@ func New(baseDir string, syncEvery int) (*LogStore, error) {
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return nil, err
 	}
-	ls := &LogStore{baseDir: baseDir, topics: make(map[string]*topicLog), syncEvery: syncEvery}
+	ls := &LogStore{baseDir: baseDir, topics: make(map[string]*topicLog), syncEvery: syncEvery, flushInterval: time.Second, done: make(chan struct{})}
+	ls.wg.Add(1)
+	go ls.flushLoop()
 	return ls, nil
+}
+
+func (ls *LogStore) flushLoop() {
+	defer ls.wg.Done()
+	ticker := time.NewTicker(ls.flushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			// copy topic list under lock
+			ls.mu.Lock()
+			topics := make([]*topicLog, 0, len(ls.topics))
+			for _, t := range ls.topics {
+				topics = append(topics, t)
+			}
+			ls.mu.Unlock()
+			for _, tl := range topics {
+				tl.mu.Lock()
+				if tl.pending > 0 {
+					_ = tl.writer.Flush()
+					_ = tl.file.Sync()
+					tl.pending = 0
+				}
+				tl.mu.Unlock()
+			}
+		case <-ls.done:
+			return
+		}
+	}
 }
 
 // OpenTopic 打开或创建 topic 的日志文件并重建索引
@@ -266,6 +303,14 @@ func (ls *LogStore) Truncate(topic string, upToOffset uint64) error {
 
 // Close flushes并关闭所有 topic 文件
 func (ls *LogStore) Close() error {
+	fmt.Println("closing logstore...")
+	// stop background flush loop first
+	ls.closeOnce.Do(func() {
+		if ls.done != nil {
+			close(ls.done)
+		}
+		ls.wg.Wait()
+	})
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	var lastErr error

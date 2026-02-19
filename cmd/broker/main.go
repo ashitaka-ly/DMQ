@@ -2,13 +2,19 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	"dmq/internal/logstore"
 	"dmq/internal/offset"
@@ -30,13 +36,60 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Println("Broker listening on :6000")
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			log.Println("accept error:", err)
-			continue
+
+	// context + signal for graceful shutdown
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	var wg sync.WaitGroup
+
+	// accept loop in goroutine so we can stop by closing listener
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+					log.Println("accept error:", err)
+					continue
+				}
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				handleConn(c, ls, osf)
+			}(conn)
 		}
-		go handleConn(conn, ls, osf)
+	}()
+
+	// wait for signal
+	<-sigCh
+	log.Println("shutting down broker...")
+	// stop accepting
+	cancel()
+	_ = ln.Close()
+
+	// wait for handlers to finish with timeout
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		log.Println("all handlers done")
+	case <-time.After(5 * time.Second):
+		log.Println("timeout waiting for handlers, forcing shutdown")
+	}
+
+	// close logstore (flush and close files)
+	if err := ls.Close(); err != nil {
+		log.Println("error closing logstore:", err)
 	}
 }
 
